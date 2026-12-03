@@ -12,11 +12,6 @@ const EXPORTS = [
       "Final answer, who wrote which share, AI help each student used, how much of the answer was copied from AI, chat before/after AI, time, rubric total, average confidence",
   },
   {
-    type: "messages",
-    label: "Discussion chat log",
-    description: "Every chat message with student name, time and whether it was before or after AI",
-  },
-  {
     type: "ai_support",
     label: "Individual AI support",
     description:

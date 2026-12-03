@@ -59,7 +59,7 @@ export async function GET(request: Request) {
     }
   }
 
-  if (!isExportType(type)) {
+  if (!isExportType(type) || type === "messages") {
     return NextResponse.json({ error: "Unknown export type" }, { status: 400 });
   }
 

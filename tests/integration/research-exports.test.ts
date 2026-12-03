@@ -95,7 +95,7 @@ describe("V2 exports", () => {
 
     const legacyV2 = await exportRoute(adminRequest(`/api/admin/export?type=v2_interventions&session=${legacy.session.code}`));
     assert.equal(legacyV2.status, 400);
-    const legacyOriginal = await exportRoute(adminRequest(`/api/admin/export?type=messages&session=${legacy.session.code}`));
+    const legacyOriginal = await exportRoute(adminRequest(`/api/admin/export?type=scenarios&session=${legacy.session.code}`));
     assert.equal(legacyOriginal.status, 200);
   });
 
