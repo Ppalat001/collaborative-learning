@@ -39,17 +39,23 @@ const OPTION_GROUPS: {
 
 function AiReply({
   text,
+  aiModel,
   disabled,
   onHide,
 }: {
   text: string;
+  aiModel: string | null;
   disabled: boolean;
   onHide: () => void;
 }) {
+  const isFallback = aiModel === "mock" || aiModel === "none";
   return (
     <div className="rounded-xl border-2 border-amber-400 bg-amber-50 p-4 shadow-sm">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-xs font-bold uppercase tracking-wide text-amber-800">AI response</p>
+        <p className="text-xs font-bold uppercase tracking-wide text-amber-800">
+          AI response
+          {isFallback ? " · standard text (AI service unavailable)" : aiModel ? ` · ${aiModel}` : ""}
+        </p>
         <button
           type="button"
           onClick={onHide}
@@ -123,6 +129,7 @@ export function ScaffoldingSelector({
                     {isSelected && scaffold && (
                       <AiReply
                         text={scaffold.aiResponse}
+                        aiModel={scaffold.aiModel}
                         disabled={disabled}
                         onHide={() => onToggle(option.type, false)}
                       />

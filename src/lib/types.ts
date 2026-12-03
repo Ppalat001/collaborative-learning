@@ -66,6 +66,8 @@ export interface IndividualScaffold {
   scaffoldingType: ScaffoldingType;
   aiResponse: string;
   selected: boolean;
+  /** The model that answered, "mock" when demo text was shown instead, or null for older rows. */
+  aiModel: string | null;
 }
 
 /**

@@ -13,6 +13,25 @@ import type { Scenario } from "@/lib/types";
 /** real = model output; mock = no API key configured; template_fallback = model output rejected. */
 export type AiOrigin = "real" | "mock" | "template_fallback";
 
+/** How many model outputs a safety validator may reject before the template is used. */
+export const VALIDATION_ATTEMPTS = 2;
+
+/** Too little time left for another round trip, so the template is used instead. */
+const MIN_RETRY_MS = 4000;
+
+/**
+ * Wall-clock ceiling for one piece of support, covering the retries. Someone is
+ * waiting on screen, so this stays close to the policy's single-call timeout.
+ */
+export function generationBudgetMs(timeoutMs: number): number {
+  return Math.round(timeoutMs * 1.6);
+}
+
+/** Appended to the system prompt so the second attempt can fix what the validator rejected. */
+export function correctionNote(reason: string): string {
+  return `Your previous attempt was rejected by an automatic safety check (${reason}). Write a new message that obeys every hard rule above. In particular, never refer to any member by name or label (not even "Member A"), never comment on who has or has not spoken, and never state or imply an answer to the scenario.`;
+}
+
 export interface GeneratedSupport {
   content: string;
   aiOrigin: AiOrigin;
@@ -30,6 +49,8 @@ export type ResponsesCaller = (options: {
   user: string;
   maxOutputTokens: number;
   timeoutMs?: number;
+  maxAttempts?: number;
+  totalBudgetMs?: number;
 }) => Promise<ResponsesCallResult>;
 
 export interface FacilitatorRequest {
@@ -74,6 +95,9 @@ export class GroupAIFacilitator {
   async generateProcessSupport(request: FacilitatorRequest): Promise<GeneratedSupport> {
     const template = getFacilitatorTemplate(request.supportType, request.scenario);
     if (!this.realConfigured()) {
+      console.error(
+        "[ai] Group facilitator fell back to template text: OPENAI_API_KEY is not set on the server"
+      );
       return {
         content: template,
         aiOrigin: "mock",
@@ -82,7 +106,7 @@ export class GroupAIFacilitator {
         latencyMs: 0,
         inputTokens: null,
         outputTokens: null,
-        note: null,
+        note: "OPENAI_API_KEY is not set on the server",
       };
     }
 
@@ -95,22 +119,49 @@ export class GroupAIFacilitator {
       previousFacilitatorTexts: request.previousFacilitatorTexts,
       limits: request.policy.facilitator,
     });
-    const result = await this.call({
-      system: prompt.system,
-      user: prompt.user,
-      maxOutputTokens: request.policy.facilitator.maxOutputTokens,
-      timeoutMs: request.policy.facilitator.timeoutMs,
-    });
-    const valid = this.validateOutput(result.text, request.memberNames, request.policy);
+
+    const limits = request.policy.facilitator;
+    const deadline = Date.now() + generationBudgetMs(limits.timeoutMs);
+    let last: ResponsesCallResult | null = null;
+    let rejection = "";
+    for (let attempt = 0; attempt < VALIDATION_ATTEMPTS; attempt++) {
+      const remaining = deadline - Date.now();
+      if (attempt > 0 && remaining < MIN_RETRY_MS) break;
+      const result = await this.call({
+        system: rejection ? `${prompt.system}\n\n${correctionNote(rejection)}` : prompt.system,
+        user: prompt.user,
+        maxOutputTokens: limits.maxOutputTokens,
+        timeoutMs: Math.min(limits.timeoutMs, remaining),
+        totalBudgetMs: remaining,
+        maxAttempts: 2,
+      });
+      last = result;
+      const valid = this.validateOutput(result.text, request.memberNames, request.policy);
+      if (valid.ok) {
+        return {
+          content: valid.value,
+          aiOrigin: "real",
+          aiModel: result.model,
+          promptVersion: FACILITATOR_PROMPT_VERSION,
+          latencyMs: result.latencyMs,
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          note: null,
+        };
+      }
+      rejection = valid.reason;
+    }
+
+    console.error(`[ai] Group facilitator output rejected: ${rejection}`);
     return {
-      content: valid.ok ? valid.value : template,
-      aiOrigin: valid.ok ? "real" : "template_fallback",
-      aiModel: result.model,
-      promptVersion: valid.ok ? FACILITATOR_PROMPT_VERSION : `${FACILITATOR_PROMPT_VERSION}+${TEMPLATE_VERSION}`,
-      latencyMs: result.latencyMs,
-      inputTokens: result.inputTokens,
-      outputTokens: result.outputTokens,
-      note: valid.ok ? null : `model output rejected: ${valid.reason}`,
+      content: template,
+      aiOrigin: "template_fallback",
+      aiModel: last?.model ?? null,
+      promptVersion: `${FACILITATOR_PROMPT_VERSION}+${TEMPLATE_VERSION}`,
+      latencyMs: last?.latencyMs ?? null,
+      inputTokens: last?.inputTokens ?? null,
+      outputTokens: last?.outputTokens ?? null,
+      note: `model output rejected: ${rejection}`,
     };
   }
 }

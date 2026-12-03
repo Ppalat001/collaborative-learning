@@ -322,6 +322,7 @@ export function toIndividualScaffold(row: ScaffoldRow): IndividualScaffold {
     scaffoldingType: row.scaffoldingType as ScaffoldingType,
     aiResponse: row.aiResponse,
     selected: row.selected,
+    aiModel: row.aiModel,
   };
 }
 

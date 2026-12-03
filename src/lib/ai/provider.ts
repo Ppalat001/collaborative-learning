@@ -45,18 +45,56 @@ export interface ResponsesCallResult {
   outputTokens: number | null;
 }
 
+/** Thrown when OPENAI_API_KEY is missing, so callers can tell misconfiguration from a provider error. */
+export class AiNotConfiguredError extends Error {
+  constructor() {
+    super("No AI provider is configured: OPENAI_API_KEY is not set on the server");
+    this.name = "AiNotConfiguredError";
+  }
+}
+
+/** A call that reached the provider but came back with nothing usable. Retried once more. */
+class EmptyResponseError extends Error {
+  constructor() {
+    super("The AI returned no text");
+    this.name = "EmptyResponseError";
+  }
+}
+
+/** Statuses that mean "try again", not "this request is wrong". */
+const TRANSIENT_STATUSES = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
+
+export function isTransientAiError(error: unknown): boolean {
+  if (error instanceof EmptyResponseError) return true;
+  if (!error || typeof error !== "object") return false;
+  if (TRANSIENT_STATUSES.has(Number((error as { status?: unknown }).status ?? 0))) return true;
+  const name = String((error as { name?: unknown }).name ?? "");
+  if (name === "APIConnectionError" || name === "APIConnectionTimeoutError") return true;
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  return /timed? ?out|econnreset|econnrefused|enotfound|epipe|socket hang up|fetch failed|network error/.test(
+    message
+  );
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
  * One Responses API call with `store: false`. Drops parameters a model rejects
- * (as the original private-support client did); never retries other failures.
+ * (as the original private-support client did) and retries transient provider
+ * failures, so a hiccup never turns into fallback text. Other failures throw.
  */
 export async function callResponsesApi(options: {
   system: string;
   user: string;
   maxOutputTokens: number;
   timeoutMs?: number;
+  /** Provider attempts for transient failures. Lower it where a participant is waiting. */
+  maxAttempts?: number;
+  /** No further attempt starts once this much time has been spent in total. */
+  totalBudgetMs?: number;
 }): Promise<ResponsesCallResult> {
   const apiKey = readApiKey();
-  if (!apiKey) throw new Error("No AI provider is configured");
+  if (!apiKey) throw new AiNotConfiguredError();
 
   // Any OpenAI-compatible provider (OpenRouter, Gemini, Groq) works via OPENAI_BASE_URL.
   const baseURL = process.env.OPENAI_BASE_URL?.trim() || undefined;
@@ -73,38 +111,53 @@ export async function callResponsesApi(options: {
     reasoning: { effort: "none" },
   };
 
-  let created: Awaited<ReturnType<typeof client.responses.create>> | undefined;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
+  let transientAttempts = 0;
+  // Each dropped parameter costs one extra pass that is not a retry of the same request.
+  let budget = maxAttempts + 2;
+
+  for (;;) {
+    budget -= 1;
     try {
-      created = await client.responses.create({
+      const created = await client.responses.create({
         model,
         instructions: options.system,
         input: options.user,
         store: false,
         ...params,
       });
-      break;
+      const text = "output_text" in created ? created.output_text.trim() : "";
+      if (!text) throw new EmptyResponseError();
+
+      const usage = (created as { usage?: { input_tokens?: number; output_tokens?: number } }).usage;
+      return {
+        text,
+        model,
+        latencyMs: Date.now() - start,
+        inputTokens: usage?.input_tokens ?? null,
+        outputTokens: usage?.output_tokens ?? null,
+      };
     } catch (error) {
       const unsupported =
         error instanceof Error ? error.message.match(/Unsupported parameter: '([^']+)'/) : null;
       const name = unsupported?.[1];
-      if (name === "max_output_tokens" || name === "reasoning") {
+      if (budget > 0 && (name === "max_output_tokens" || name === "reasoning")) {
         delete params[name];
+        continue;
+      }
+      const outOfTime =
+        options.totalBudgetMs !== undefined && Date.now() - start >= options.totalBudgetMs;
+      if (budget > 0 && !outOfTime && transientAttempts < maxAttempts - 1 && isTransientAiError(error)) {
+        transientAttempts += 1;
+        // Without `reasoning: none` a reasoning model can spend the whole budget
+        // thinking and return empty text, so give the retry more room.
+        if (error instanceof EmptyResponseError && params.max_output_tokens && !params.reasoning) {
+          params.max_output_tokens = Math.min(params.max_output_tokens * 2, 4000);
+        }
+        await sleep(500 * transientAttempts);
         continue;
       }
       throw error;
     }
   }
-  if (!created || !("output_text" in created)) {
-    throw new Error("The AI returned no response");
-  }
-
-  const usage = (created as { usage?: { input_tokens?: number; output_tokens?: number } }).usage;
-  return {
-    text: created.output_text.trim(),
-    model,
-    latencyMs: Date.now() - start,
-    inputTokens: usage?.input_tokens ?? null,
-    outputTokens: usage?.output_tokens ?? null,
-  };
 }

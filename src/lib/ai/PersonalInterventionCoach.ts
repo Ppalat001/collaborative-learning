@@ -1,5 +1,11 @@
-import { callResponsesApi, isRealAiConfigured } from "@/lib/ai/provider";
-import type { GeneratedSupport, ResponsesCaller } from "@/lib/ai/GroupAIFacilitator";
+import { callResponsesApi, isRealAiConfigured, type ResponsesCallResult } from "@/lib/ai/provider";
+import {
+  correctionNote,
+  generationBudgetMs,
+  VALIDATION_ATTEMPTS,
+  type GeneratedSupport,
+  type ResponsesCaller,
+} from "@/lib/ai/GroupAIFacilitator";
 import { CollaborationMonitor } from "@/lib/intervention/CollaborationMonitor";
 import type { InterventionPolicy } from "@/lib/intervention/policies";
 import {
@@ -71,6 +77,9 @@ export class PersonalInterventionCoach {
   }): Promise<GeneratedSupport> {
     const template = getPrivateOfferTemplate(input.supportType);
     if (!this.realConfigured()) {
+      console.error(
+        "[ai] Private suggestion fell back to template text: OPENAI_API_KEY is not set on the server"
+      );
       return {
         content: template,
         aiOrigin: "mock",
@@ -79,7 +88,7 @@ export class PersonalInterventionCoach {
         latencyMs: 0,
         inputTokens: null,
         outputTokens: null,
-        note: null,
+        note: "OPENAI_API_KEY is not set on the server",
       };
     }
     const prompt = buildPrivateOfferRequest({
@@ -88,24 +97,49 @@ export class PersonalInterventionCoach {
       discussion: input.snapshot.discussion,
       limits: input.policy.facilitator,
     });
-    const result = await this.call({
-      system: prompt.system,
-      user: prompt.user,
-      maxOutputTokens: input.policy.facilitator.maxOutputTokens,
-      timeoutMs: input.policy.facilitator.timeoutMs,
-    });
-    const valid = validatePrivateOfferOutput(result.text, input.policy.facilitator.maxOutputChars);
+
+    const limits = input.policy.facilitator;
+    const deadline = Date.now() + generationBudgetMs(limits.timeoutMs);
+    let last: ResponsesCallResult | null = null;
+    let rejection = "";
+    for (let attempt = 0; attempt < VALIDATION_ATTEMPTS; attempt++) {
+      const remaining = deadline - Date.now();
+      if (attempt > 0 && remaining < 4000) break;
+      const result = await this.call({
+        system: rejection ? `${prompt.system}\n\n${correctionNote(rejection)}` : prompt.system,
+        user: prompt.user,
+        maxOutputTokens: limits.maxOutputTokens,
+        timeoutMs: Math.min(limits.timeoutMs, remaining),
+        totalBudgetMs: remaining,
+        maxAttempts: 2,
+      });
+      last = result;
+      const valid = validatePrivateOfferOutput(result.text, limits.maxOutputChars);
+      if (valid.ok) {
+        return {
+          content: valid.value,
+          aiOrigin: "real",
+          aiModel: result.model,
+          promptVersion: PRIVATE_OFFER_PROMPT_VERSION,
+          latencyMs: result.latencyMs,
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          note: null,
+        };
+      }
+      rejection = valid.reason;
+    }
+
+    console.error(`[ai] Private suggestion output rejected: ${rejection}`);
     return {
-      content: valid.ok ? valid.value : template,
-      aiOrigin: valid.ok ? "real" : "template_fallback",
-      aiModel: result.model,
-      promptVersion: valid.ok
-        ? PRIVATE_OFFER_PROMPT_VERSION
-        : `${PRIVATE_OFFER_PROMPT_VERSION}+${TEMPLATE_VERSION}`,
-      latencyMs: result.latencyMs,
-      inputTokens: result.inputTokens,
-      outputTokens: result.outputTokens,
-      note: valid.ok ? null : `model output rejected: ${valid.reason}`,
+      content: template,
+      aiOrigin: "template_fallback",
+      aiModel: last?.model ?? null,
+      promptVersion: `${PRIVATE_OFFER_PROMPT_VERSION}+${TEMPLATE_VERSION}`,
+      latencyMs: last?.latencyMs ?? null,
+      inputTokens: last?.inputTokens ?? null,
+      outputTokens: last?.outputTokens ?? null,
+      note: `model output rejected: ${rejection}`,
     };
   }
 }

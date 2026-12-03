@@ -1,4 +1,4 @@
-import { callResponsesApi, readApiKey } from "@/lib/ai/provider";
+import { AiNotConfiguredError, callResponsesApi, readApiKey } from "@/lib/ai/provider";
 import {
   buildScaffoldRequest,
   getMockScaffoldResponse,
@@ -6,6 +6,9 @@ import {
 import type { ScaffoldingType, Scenario } from "@/lib/types";
 
 export function describeAiError(error: unknown): string {
+  if (error instanceof AiNotConfiguredError) {
+    return "No AI service is configured: OPENAI_API_KEY is missing on the server. Set it in Railway under Service -> Variables and redeploy.";
+  }
   const status =
     typeof error === "object" && error !== null && "status" in error
       ? Number((error as { status: unknown }).status)
@@ -32,6 +35,22 @@ export interface ScaffoldResult {
   systemPrompt: string;
   userPrompt: string;
   mocked: boolean;
+  /** Why demo text was shown instead of a model answer; null when the AI answered. */
+  fallbackReason: string | null;
+}
+
+/** Writes the demo text used when no API key is set; only the synthetic pilot fixture sets one. */
+export type MockScaffoldWriter = (
+  scaffoldingType: ScaffoldingType,
+  scenario: Scenario,
+  discussionText: string,
+  groupAnswer: string
+) => string;
+
+const globalForMock = globalThis as typeof globalThis & { __collabMockScaffoldWriter?: MockScaffoldWriter };
+
+export function setMockScaffoldWriter(writer: MockScaffoldWriter | null) {
+  globalForMock.__collabMockScaffoldWriter = writer ?? undefined;
 }
 
 export async function generateScaffoldResponse(
@@ -54,29 +73,52 @@ export async function generateScaffoldResponse(
       systemPrompt: system,
       userPrompt: user,
       mocked: true,
+      fallbackReason: null,
     };
   }
 
-  if (!readApiKey()) {
+  const fallback = (reason: string): ScaffoldResult => {
+    const writer = globalForMock.__collabMockScaffoldWriter;
     return {
-      response: getMockScaffoldResponse(scaffoldingType, scenario),
+      response: writer
+        ? writer(scaffoldingType, scenario, discussionText, groupAnswer)
+        : getMockScaffoldResponse(scaffoldingType, scenario),
       model: "mock",
       latencyMs: 0,
       systemPrompt: system,
       userPrompt: user,
       mocked: true,
+      fallbackReason: reason,
     };
+  };
+
+  if (!readApiKey()) {
+    console.error("[ai] Step 2 support fell back to demo text: OPENAI_API_KEY is not set on the server");
+    return fallback("OPENAI_API_KEY is not set on the server");
   }
 
   // Current models (including gpt-6-luna) answer through /v1/responses, not chat completions.
-  const result = await callResponsesApi({ system, user, maxOutputTokens: 800 });
-
-  return {
-    response: result.text || "Unable to generate a response. Please continue your discussion.",
-    model: result.model,
-    latencyMs: result.latencyMs,
-    systemPrompt: system,
-    userPrompt: user,
-    mocked: false,
-  };
+  try {
+    const result = await callResponsesApi({
+      system,
+      user,
+      maxOutputTokens: 800,
+      timeoutMs: 30000,
+      totalBudgetMs: 45000,
+      maxAttempts: 2,
+    });
+    return {
+      response: result.text,
+      model: result.model,
+      latencyMs: result.latencyMs,
+      systemPrompt: system,
+      userPrompt: user,
+      mocked: false,
+      fallbackReason: null,
+    };
+  } catch (error) {
+    // Demo text keeps the session usable; the reason travels to the UI and the logs.
+    console.error("[ai] Step 2 support fell back to demo text:", error);
+    return fallback(describeAiError(error));
+  }
 }

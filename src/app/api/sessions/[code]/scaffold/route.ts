@@ -140,6 +140,7 @@ export async function POST(
         scenarioOrder,
         scaffoldingType,
         mocked: result.mocked,
+        fallbackReason: result.fallbackReason,
         model: result.model,
         latencyMs: result.latencyMs,
         chatMessagesBefore: discussionText ? discussionText.split("\n").length : 0,

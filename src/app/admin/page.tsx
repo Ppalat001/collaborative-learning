@@ -180,6 +180,18 @@ interface MemberStatus {
   droppedOut: boolean;
 }
 
+interface AiCheckResponse {
+  ok: boolean;
+  model: string;
+  latencyMs?: number;
+  error?: string;
+}
+
+interface AiCheckState {
+  state: "running" | "ok" | "failed";
+  message: string;
+}
+
 interface GroupSummary {
   code: string;
   createdAt: string;
@@ -230,6 +242,7 @@ export default function AdminPage() {
   const [allV2Groups, setAllV2Groups] = useState(false);
   const [loadedMembers, setLoadedMembers] = useState<{ code: string; members: MemberStatus[] } | null>(null);
   const [dropoutMember, setDropoutMember] = useState("");
+  const [aiCheck, setAiCheck] = useState<AiCheckState | null>(null);
 
   const run = async (action: () => Promise<void>) => {
     setError(null);
@@ -262,6 +275,28 @@ export default function AdminPage() {
   };
 
   const loadGroups = () => run(() => fetchGroups(selected));
+
+  const checkAi = () =>
+    run(async () => {
+      setAiCheck({ state: "running", message: "Sending a test prompt to the AI provider..." });
+      try {
+        const res = await adminFetch("/api/admin/ai-check", password, { method: "POST" });
+        const data: AiCheckResponse = await res.json();
+        setAiCheck(
+          data.ok
+            ? {
+                state: "ok",
+                message: `Live AI is working: ${data.model} replied in ${data.latencyMs} ms. Every AI request in a session goes to this provider.`,
+              }
+            : { state: "failed", message: data.error ?? "The AI provider did not answer." }
+        );
+      } catch (err) {
+        setAiCheck({
+          state: "failed",
+          message: err instanceof Error ? err.message : "The AI check could not run.",
+        });
+      }
+    });
 
   const selectGroup = (code: string) => {
     setSelected(code);
@@ -367,7 +402,29 @@ export default function AdminPage() {
           >
             {groups ? "Refresh groups" : "Load groups"}
           </button>
+          <button
+            type="button"
+            onClick={checkAi}
+            disabled={!password || aiCheck?.state === "running"}
+            className="rounded-lg border border-indigo-300 px-4 py-2 text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+          >
+            Check AI service
+          </button>
         </div>
+
+        {aiCheck && (
+          <p
+            className={`mt-3 rounded-lg px-3 py-2 text-sm ${
+              aiCheck.state === "ok"
+                ? "bg-emerald-50 text-emerald-800"
+                : aiCheck.state === "failed"
+                  ? "bg-red-50 text-red-700"
+                  : "bg-slate-50 text-slate-600"
+            }`}
+          >
+            {aiCheck.message}
+          </p>
+        )}
 
         {groups && (
           <label className="mt-5 block max-w-xl space-y-1">
